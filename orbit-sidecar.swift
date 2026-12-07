@@ -116,7 +116,9 @@ func sourcesArr() -> String {                     // the JSON array behind GET /
 func runPS() -> [(pid_t, String)] {
     let p = Process(); p.launchPath = "/bin/ps"; p.arguments = ["-axo", "pid=,comm="]
     let pipe = Pipe(); p.standardOutput = pipe; try? p.run()
+    pipe.fileHandleForWriting.closeFile()  // ⟦PIPE-LEAK-FIX⟧ close the parent's write copy: EOF arrives when the child exits
     let d = pipe.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
+    pipe.fileHandleForReading.closeFile()  // ⟦PIPE-LEAK-FIX⟧ close the read end once drained
     var out: [(pid_t, String)] = []
     for line in String(data: d, encoding: .utf8)?.split(separator: "\n") ?? [] {
         let t = line.trimmingCharacters(in: .whitespaces); guard !t.isEmpty else { continue }
@@ -536,10 +538,12 @@ func runOA(_ src: String, _ timeout: Double) -> String? {
     let sem = DispatchSemaphore(value: 0)
     DispatchQueue.global(qos: .utility).async {
         let d = out.fileHandleForReading.readDataToEndOfFile()
+        out.fileHandleForReading.closeFile()  // ⟦PIPE-LEAK-FIX⟧ close the read end once drained
         res = String(data: d, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
         sem.signal()
     }
     do { try p.run() } catch { return nil }
+    out.fileHandleForWriting.closeFile()  // ⟦PIPE-LEAK-FIX⟧ close the parent's write copy: EOF arrives when the child exits
     if sem.wait(timeout: .now() + timeout) == .timedOut { p.interrupt(); p.terminate(); return nil }
     // ⟦HONEST-VERBS⟧ a failed osascript exits non-zero with EMPTY stdout, which
     // used to return "" (non-nil) and made every Apple Events fallback report
@@ -695,9 +699,10 @@ func readNowPlayingViaPerl() -> [String: Any]? {
     p.arguments = [paths.pl, paths.dylib, "adapter_get_env"]
     let outPipe = Pipe(); p.standardOutput = outPipe; p.standardError = FileHandle.nullDevice
     do { try p.run() } catch { return nil }
+    outPipe.fileHandleForWriting.closeFile()  // ⟦PIPE-LEAK-FIX⟧ close the parent's write copy: EOF arrives when the child exits
     var data = Data()
     let drained = DispatchSemaphore(value: 0)
-    DispatchQueue.global().async { data = outPipe.fileHandleForReading.readDataToEndOfFile(); drained.signal() }
+    DispatchQueue.global().async { data = outPipe.fileHandleForReading.readDataToEndOfFile(); outPipe.fileHandleForReading.closeFile(); drained.signal() }
     DispatchQueue.global().asyncAfter(deadline: .now() + 5) { if p.isRunning { p.terminate() } }
     p.waitUntilExit(); drained.wait()
     guard p.terminationStatus == 0, !data.isEmpty,
@@ -720,10 +725,11 @@ func npDiag() -> [String: Any] {
     p.arguments = [paths.pl, paths.dylib, "adapter_get_env"]
     let o = Pipe(); let e = Pipe(); p.standardOutput = o; p.standardError = e
     do { try p.run() } catch { return ["pl": paths.pl, "dylib": paths.dylib, "runErr": "\(error)"] }
+    o.fileHandleForWriting.closeFile(); e.fileHandleForWriting.closeFile()  // ⟦PIPE-LEAK-FIX⟧ close the parent's write copies
     var outD = Data(); var errS = ""
     let d1 = DispatchSemaphore(value: 0); let d2 = DispatchSemaphore(value: 0)
-    DispatchQueue.global().async { outD = o.fileHandleForReading.readDataToEndOfFile(); d1.signal() }
-    DispatchQueue.global().async { errS = String(data: e.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""; d2.signal() }
+    DispatchQueue.global().async { outD = o.fileHandleForReading.readDataToEndOfFile(); o.fileHandleForReading.closeFile(); d1.signal() }
+    DispatchQueue.global().async { errS = String(data: e.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""; e.fileHandleForReading.closeFile(); d2.signal() }
     DispatchQueue.global().asyncAfter(deadline: .now() + 5) { if p.isRunning { p.terminate() } }
     p.waitUntilExit(); d1.wait(); d2.wait()
     var title = ""
@@ -915,9 +921,10 @@ func sendMediaCommand(_ code: Int) -> Bool {
     p.environment = env
     let outPipe = Pipe(); p.standardOutput = outPipe; p.standardError = FileHandle.nullDevice
     do { try p.run() } catch { log("sendMediaCommand run failed: \(error)"); return false }
+    outPipe.fileHandleForWriting.closeFile()  // ⟦PIPE-LEAK-FIX⟧ close the parent's write copy: EOF arrives when the child exits
     var data = Data()
     let drained = DispatchSemaphore(value: 0)
-    DispatchQueue.global().async { data = outPipe.fileHandleForReading.readDataToEndOfFile(); drained.signal() }
+    DispatchQueue.global().async { data = outPipe.fileHandleForReading.readDataToEndOfFile(); outPipe.fileHandleForReading.closeFile(); drained.signal() }
     DispatchQueue.global().asyncAfter(deadline: .now() + 5) { if p.isRunning { p.terminate() } }
     p.waitUntilExit(); drained.wait()
     let out = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -1268,9 +1275,11 @@ func handle(_ conn: NWConnection, _ req: String) {
             let sem = DispatchSemaphore(value: 0); var txt = ""; var code = -99
             p.terminationHandler = { task in
                 txt = String(data: o.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                o.fileHandleForReading.closeFile()  // ⟦PIPE-LEAK-FIX⟧ close the read end once drained
                 code = Int(task.terminationStatus); sem.signal()
             }
             do { try p.run() } catch { return ["err": "\(error)"] }
+            o.fileHandleForWriting.closeFile()  // ⟦PIPE-LEAK-FIX⟧ close the parent's write copy: EOF arrives when the child exits
             if sem.wait(timeout: .now() + 5) == .timedOut { if p.isRunning { p.terminate() }; return ["rc": "timeout", "out": txt] }
             return ["rc": code, "out": txt.trimmingCharacters(in: .whitespacesAndNewlines)]
         }
