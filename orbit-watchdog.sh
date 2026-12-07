@@ -2,7 +2,7 @@
 # Orbit sidecar watchdog. launchd KeepAlive covers EXIT; this covers
 # "alive-but-tap-dead / wedged" (e.g. output-device change invalidating the
 # aggregate tap, or the HTTP/SSE loop stalling). Detected via the live /stream:
-#   - no HTTP / no frames at all  -> kick
+#   - no frames AND /health also fails -> kick (empty stream alone = quiet, not dead)
 #   - every frame has empty sources ("s":[]) -> taps never came up -> kick
 #   - sources present (even silent, act:0)   -> healthy, do nothing
 # Rate-limited so a genuinely-silent system can't trigger a kick loop.
@@ -30,7 +30,20 @@ if [ -z "$body" ]; then
   # fails both, a scheduler hiccup gets 15 seconds to prove innocence.
   sleep 2
   body="$(curl -s --max-time 6 http://127.0.0.1:8107/stream 2>/dev/null)"
-  if [ -z "$body" ]; then kick "no-stream(x2)"; exit 0; fi
+  if [ -z "$body" ]; then
+    # ⟦QUIET IS NOT DEAD (Bob, 2026-12-07)⟧ /stream is SSE: curl ALWAYS exits 28
+    # (timeout) on a healthy stream — that is the connection staying OPEN, not a
+    # failure (measured: exit=28 http=200 bytes=49920 on a healthy sidecar). On a
+    # quiet, unarmed box (nothing playing, mic cold) the levels loop idles and an
+    # empty window is the CORRECT state, and the sidecar self-heals it. Empty body
+    # alone is NOT proof of a wedge. Gate the kick on /health: a sidecar that still
+    # answers /health is alive-and-idle, not dead. Only a process failing BOTH
+    # /stream AND /health is truly wedged -> kick. This ends the ~33.5-min churn
+    # (38 kicks/day) that re-tapped every audio stream on a healthy sidecar.
+    health="$(curl -s --max-time 3 http://127.0.0.1:8107/health 2>/dev/null)"
+    if [ -n "$health" ]; then exit 0; fi   # alive + idle stream = quiet, not dead
+    kick "no-stream(x2)+health-dead"; exit 0
+  fi
 fi
 
 frames="$(printf '%s' "$body" | grep -c '"s":')"
