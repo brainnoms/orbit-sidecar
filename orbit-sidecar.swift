@@ -71,6 +71,8 @@ final class HelloRec { var conn: NWConnection?; var version = ""; var lastHello 
 let cpLock = NSLock()
 var roster: [String: HelloRec] = [:]              // bootId -> presence (cpLock)
 var mainBoot: String? = nil                       // current elected main (cpLock)
+var mainGraceUntil = Date.distantPast             // ⟦ELECTION-HYSTERESIS⟧ hold main through a momentary conn blip (cpLock)
+let ELECTION_GRACE = 30.0                         // hold a main with no .ready candidate this long before clearing it
 var protoConns: [NWConnection] = []               // every live proto SSE conn (cpLock)
 // ⟦EPOCH-TRUTH⟧ One visualizer is the truth: the boot claiming the highest module-load
 // epoch (ms). epoch==0 means legacy client. Once an epoch>0 claim exists, superseded
@@ -982,7 +984,17 @@ func cpElection() {
     for (b, r) in roster where r.conn?.state == .ready && r.lastHello != Date.distantPast {
         if best == nil || r.lastHello > best!.1 { best = (b, r.lastHello) }
     }
-    let newMain = best?.0; let oldMain = mainBoot
+    let oldMain = mainBoot
+    var newMain = best?.0
+    // ⟦ELECTION-HYSTERESIS⟧ The control-plane conn blips non-ready for a moment on
+    // every reconnect; without this the election drops to main=none each time and
+    // the visualizer + now-playing BLANK for the whole reconnect window (Bob:
+    // "accurate for a few seconds then blanks"). Hold the last main through a short
+    // grace — the reconnect re-elects it (cpAttach→cpElection). Only clear once the
+    // grace expires with still no candidate (the main is truly gone). The grace
+    // refreshes ONLY on a real .ready candidate, so a dead main still clears.
+    if newMain == nil, let om = oldMain, Date() < mainGraceUntil { newMain = om }
+    if best != nil { mainGraceUntil = Date().addingTimeInterval(ELECTION_GRACE) }
     let changed = newMain != oldMain; mainBoot = newMain
     let nc = newMain.flatMap { roster[$0]?.conn }; let oc = oldMain.flatMap { roster[$0]?.conn }
     cpLock.unlock()
@@ -1001,7 +1013,7 @@ func cpAttach(_ conn: NWConnection, _ boot: String?, _ epoch: Double = 0, _ role
         else { goneResp(conn); return }
     }
     cpLock.lock(); protoConns.append(conn)
-    if let b = boot, !b.isEmpty { let r = roster[b] ?? HelloRec(); r.conn = conn; if epoch > 0 { r.epoch = max(r.epoch, epoch) }; roster[b] = r }
+    if let b = boot, !b.isEmpty { let r = roster[b] ?? HelloRec(); r.conn = conn; r.lastHello = Date(); if epoch > 0 { r.epoch = max(r.epoch, epoch) }; roster[b] = r }  // ⟦ELECTION-HYSTERESIS⟧ refresh presence on attach: a pruned-then-reconnected boot must NOT recreate with lastHello=distantPast, which the election skips → main=none → re-prune (the churn loop)
     cpLock.unlock()
     streamRegLock.lock(); streamReg.append((conn, boot ?? "", epoch, role)); streamRegLock.unlock()
     streamEnforce()
@@ -1441,9 +1453,26 @@ every(5.0) { cpPrune() }
 // sources + live targets 20s after boot => full rebuild, at most once a minute.
 let bootTime = CACurrentMediaTime()
 var noTapsRebuildAt: CFTimeInterval = 0
+var deadTapRebuildAt: CFTimeInterval = 0          // ⟦AGG-SELF-HEAL-GAP⟧ rate-limit for the never-rendered rebuild
+// ⟦AGG-SELF-HEAL-GAP⟧ now-playing says audio SHOULD be flowing — the signal that
+// distinguishes a stale/dead aggregate from a genuinely quiet machine (which
+// legitimately keeps lastRender==0 forever and must NOT be rebuilt).
+func nowPlayingIsLive() -> Bool {
+    npLock.lock(); let s = npCache; npLock.unlock()
+    return s.contains("\"state\":\"playing\"")
+}
 every(5.0) {
     lock.lock(); let active = !byObj.isEmpty; let lr = lastRender; lock.unlock()
     if active, lr > 0, CACurrentMediaTime() - lr > 15 { log("stall: no render for >15s"); rebuildQ.async { rebuildTaps("stall") } }
+    // ⟦AGG-SELF-HEAL-GAP⟧ sources exist but the aggregate NEVER rendered (lr==0):
+    // the stall rule needs lr>0 and the no-taps rule needs !active, so "taps present
+    // but dead" fell BETWEEN them and never self-healed — the wedge that forced a
+    // manual restart. Rebuild only when now-playing proves audio should be flowing,
+    // at most once a minute. A quiet machine (nowplaying empty) is left alone.
+    if active, lr == 0, CACurrentMediaTime() - bootTime > 20, CACurrentMediaTime() - deadTapRebuildAt > 60, nowPlayingIsLive() {
+        deadTapRebuildAt = CACurrentMediaTime()
+        log("self-heal: taps never rendered + nowplaying live — rebuilding"); rebuildQ.async { rebuildTaps("never-rendered") }
+    }
     if !active, CACurrentMediaTime() - bootTime > 20, CACurrentMediaTime() - noTapsRebuildAt > 60, !enumerateTargets().isEmpty {
         noTapsRebuildAt = CACurrentMediaTime()
         log("self-heal: zero taps 20s after boot — rebuilding"); rebuildQ.async { rebuildTaps("no-taps") }
