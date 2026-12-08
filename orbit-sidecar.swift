@@ -1020,12 +1020,16 @@ func cpPrune() {
     cpLock.lock()
     let now = Date()
     for (b, r) in roster where r.conn?.state != .ready {
+        r.conn?.cancel()  // ⟦CONN-LEAK-FIX⟧ cancel before dropping: releases the fd (ARC alone leaves it CLOSED-but-held)
         r.conn = nil
         if now.timeIntervalSince(r.lastHello) > 30 { roster.removeValue(forKey: b); log("cp-prune \(b)") }
     }
+    for c in protoConns where c.state != .ready { c.cancel() }  // ⟦CONN-LEAK-FIX⟧
     protoConns = protoConns.filter { $0.state == .ready }
     cpLock.unlock()
-    streamRegLock.lock(); streamReg = streamReg.filter { $0.c.state == .ready }; streamRegLock.unlock()
+    streamRegLock.lock()
+    for e in streamReg where e.c.state != .ready { e.c.cancel() }  // ⟦CONN-LEAK-FIX⟧
+    streamReg = streamReg.filter { $0.c.state == .ready }; streamRegLock.unlock()
     streamEnforce()
     cpElection()
 }
@@ -1407,7 +1411,7 @@ func sseTick() {                        // pump queue
         sseHotTicks += 1
         sseLastTick = CACurrentMediaTime()
         let frame = frameJSON(reset: true)
-        for c in conns { if c.state == .ready { send(c, "event: levels\ndata: " + frame + "\n\n"); alive.append(c) } }
+        for c in conns { if c.state == .ready { send(c, "event: levels\ndata: " + frame + "\n\n"); alive.append(c) } else { c.cancel() } }  // ⟦CONN-LEAK-FIX⟧ cancel what you drop: NWConnection needs cancel() to release the fd; dropping the reference alone leaves it CLOSED-but-held (the watchdog's 15s /stream probe leaked one fd each, ~4/min)
     } else if sseHot {
         // hot roster went empty: countdown, then downshift to heartbeat
         if sseEmptySince == 0 { sseEmptySince = CACurrentMediaTime() }
