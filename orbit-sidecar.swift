@@ -1248,7 +1248,20 @@ func handle(_ conn: NWConnection, _ req: String) {
         roster[boot] = r
         var cb: String? = nil; var ce: Double = 0
         for (b2, rr) in roster where rr.epoch > ce { ce = rr.epoch; cb = b2 }
-        let replacedHere = ce > 0 && r.epoch < ce && cb != boot
+        // ⟦ZOMBIE-GATE⟧ (t_c71d589d) replaced:true is a RETIREMENT ORDER — only a boot
+        // with a LIVE proto conn can act on it. A conn-less, heartbeat-only boot (a
+        // pre-gate zombie whose EventSource was 410'd long ago) must NOT be told it is
+        // replaced: its frozen old-code orbitRetire tears down the SHARED mediaBus —
+        // closing the LIVE generation's EventSource on every reclaim cycle (the ~45s
+        // die/revive flap, main<->none forever). The cpAttach 410 door stays the
+        // enforcement point for real conns; a zombie gets an honest {ok:true} and
+        // heartbeats harmlessly into the void.
+        let replacedHere = ce > 0 && r.epoch < ce && cb != boot && r.conn?.state == .ready
+        if replacedHere {   // ⟦REPLACED-DBG⟧ elected=true yet replaced — dump the roster to see WHO out-epochs the live main
+            var dump: [String] = []
+            for (b2, rr) in roster { dump.append("\(b2):e\(Int(rr.epoch))\(rr.conn?.state == .ready ? ":R" : ":d")") }
+            log("REPLACED-DBG boot=\(boot):e\(Int(r.epoch)) claim=\(cb ?? "nil"):e\(Int(ce)) roster=[\(dump.joined(separator: " "))]")
+        }
         cpLock.unlock()
         cpElection()
         cpLock.lock(); let isMain = mainBoot == boot; cpLock.unlock()
