@@ -767,6 +767,13 @@ func providerMediaRemote() -> NowPlaying? {
     np.album = s("album")
     np.state = ((d.object(forKey: "playing" as NSString) as? NSNumber)?.boolValue ?? false) ? "playing" : "paused"
     busSessionPid = Int(n("processIdentifier"))   // ⟦FROZEN-BUT-ACTIVE⟧ traffic-beats-declaration witness
+    // ⟦APP-QUIT⟧ (t_11ba108c) Bob's law: app closure ends that app's time in
+    // Now Playing. The bus cache HOLDS CORPSES (2026-10-26 law) — a record whose
+    // process is gone is a memory, not a session. Dead pid → no session → the
+    // card and its controls clear instead of persisting behind the app. Source
+    // reaping on closure is already scan()'s job (retire when the target list
+    // loses the process, every 4s).
+    if busSessionPid > 0 && NSRunningApplication(processIdentifier: pid_t(busSessionPid)) == nil { return nil }
     np.app = appNameForPID(busSessionPid)
     np.pos = n("elapsedTime"); np.dur = n("duration")
     busLastMeta = (track: np.track, artist: np.artist, album: np.album, state: np.state, dur: np.dur, pos: np.pos)   // ⟦TV-MERGE⟧ AFTER pos/dur populate
