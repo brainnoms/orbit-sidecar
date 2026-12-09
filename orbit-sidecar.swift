@@ -616,7 +616,7 @@ func activeMediaApp() -> String? {
     var best: (String, CFTimeInterval)? = nil
     for s in srcs {
         let base = s.label.components(separatedBy: ":").first ?? s.label
-        guard base == "Music" || base == "Spotify" else { continue }
+        guard base == "Music" || base == "Spotify" || base == "TV" else { continue }  // ⟦TV-APP-LANE⟧ (t_11ba108c) follow the speaker: a loud TV must not be shadowed by a paused-but-reported Music
         if now - s.lastLoud < 2.0 && (best == nil || s.lastLoud > best!.1) { best = (base, s.lastLoud) }
     }
     return best?.0
@@ -857,8 +857,19 @@ func readNowPlaying() -> String {
             let s2 = npBusJSON(np)
             if !s2.isEmpty { starveBus = s2 }
             if mrFrozen == 4 { log("MR-FROZEN-BUT-ACTIVE pos frozen at \(np.pos) — audio live; record retained, fallback first") }
-        } else if mrFrozen == 4 {
-            log("MR-STALE pos frozen at \(np.pos) — falling back to Apple Events")
+        } else {
+            if mrFrozen == 4 {
+                log("MR-STALE pos frozen at \(np.pos) — falling back to Apple Events")
+            }
+            // ⟦ART-STARVE-NEUTRAL⟧ (t_11ba108c) a pos-FROZEN bus record is starved too:
+            // capture it per-poll so a dead fallback chain degrades to an honest
+            // (possibly stale) tile instead of blank. LIVE PROOF 2026-12-09: the TV
+            // app's MR cache froze at 157s/timestamp 10:13:24Z while the episode kept
+            // playing (AE position advanced 920→941) — the old code served BLANK for
+            // the whole episode because this branch captured nothing. Fallback-with-
+            // data still wins: the 2026-10-26 stale-art lie class is untouched.
+            let s = npBusJSON(np)
+            if !s.isEmpty { starveBus = s }
         }
     }
     let empty = "{\"app\":\"\",\"track\":\"\",\"artist\":\"\",\"album\":\"\",\"state\":\"\",\"pos\":0}"
@@ -866,12 +877,20 @@ func readNowPlaying() -> String {
     // reported apps are fallback only.
     var order: [String] = []
     if let l = activeMediaApp() { order.append(l) }
-    for k in ["Music", "Spotify"] where !order.contains(k) { order.append(k) }
+    for k in ["Music", "Spotify", "TV"] where !order.contains(k) { order.append(k) }  // ⟦TV-APP-LANE⟧ (t_11ba108c) TV joins the fallback LAST — reached only when no Music/Spotify session answers; purely additive. LIVE 2026-12-09: the TV app's MR bus cache froze at 157s while AE reported live position — without TV in the order the panel blanked for the whole episode.
     for app in order {
         guard (runOA("tell application \"System Events\" to return (name of processes) contains \"\(app)\"", 0.8) ?? "") == "true" else { continue }
         let st = runOA("tell application \"\(app)\" to return \"\" & (player state)", 0.8) ?? ""
         guard st == "playing" || st == "paused" else { continue }
-        guard let rec = runOA("tell application \"\(app)\" to return (name of current track) & linefeed & (artist of current track) & linefeed & (album of current track) & linefeed & ((duration of current track) as string)", 0.8) else { continue }
+        // ⟦TV-APP-LANE⟧ (t_11ba108c) TV's Apple Events answers state/name/position/duration,
+        // but `artist of current track` dies with a descriptor-type mismatch (-10001) and
+        // `artwork` with -1728 — and ONE failed field kills the whole concatenated query,
+        // so TV was skipped even as the loud witness. TV gets a per-field tolerant script;
+        // failed fields come back "". Music and Spotify keep the concatenated query, byte-for-byte.
+        let recSrc = app == "TV"
+            ? "tell application \"TV\"\nset n to \"\"\nset a to \"\"\nset b to \"\"\nset d to \"0\"\ntry\nset n to name of current track\nend try\ntry\nset a to artist of current track\nend try\ntry\nset b to album of current track\nend try\ntry\nset d to (duration of current track) as string\nend try\nreturn n & linefeed & a & linefeed & b & linefeed & d\nend tell"
+            : "tell application \"\(app)\" to return (name of current track) & linefeed & (artist of current track) & linefeed & (album of current track) & linefeed & ((duration of current track) as string)"
+        guard let rec = runOA(recSrc, 0.8) else { continue }
         // Artwork settle: Apple Music's `artwork` property LAGS `current track`.
         // Never commit the previous cover under the new key. Re-grab each poll
         // until the bytes actually differ from the last track's art; only after a
@@ -892,7 +911,7 @@ func readNowPlaying() -> String {
         // Music keeps its native artwork path untouched. Cooldown so an unmatched
         // lookup can't hammer iTunes every poll.
         artLock.lock(); let stillMissing = artKey != key; artLock.unlock()
-        if app != "Music" && stillMissing && now >= itunesNext {
+        if app != "Music" && app != "TV" && stillMissing && now >= itunesNext {  // ⟦TV-APP-LANE⟧ (t_11ba108c) TV's artist is "" — a term-less catalog search would fetch a RANDOM cover; the neutral tile is the honest answer (card acceptance: neutral art)
             itunesNext = now + 8.0
             let rp = rec.components(separatedBy: "\n")
             let t0 = rp.first ?? ""
