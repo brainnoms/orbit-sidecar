@@ -695,6 +695,13 @@ var mrFrozen = 0
 var artStarveKey = ""
 var artStarveAt: CFTimeInterval = 0
 var busSessionPid: Int = -1   // ⟦FROZEN-BUT-ACTIVE⟧ (t_11ba108c) bus session's processIdentifier at last read
+// ⟦TV-MERGE⟧ (t_11ba108c) each field from its best witness: the bus carries the
+// metadata (title/artist/ALBUM — the show name; the TV app's AE dictionary does
+// not expose it) and the true duration; AE carries the position (the bus cache
+// FREEZES on video — frozen at 157s while the episode ran to 1950s+). Written
+// and read on the single 2s poller thread — no lock.
+var busLastMeta: (track: String, artist: String, album: String, state: String, dur: Double, pos: Double)? = nil
+var aeLastPos: Double = 0     // ⟦TV-MERGE⟧ last AE position truth — held when an AE probe stalls
 func readNowPlayingViaPerl() -> [String: Any]? {
     guard let paths = resolveHelperPaths() else { return nil }
     let p = Process()
@@ -762,6 +769,7 @@ func providerMediaRemote() -> NowPlaying? {
     busSessionPid = Int(n("processIdentifier"))   // ⟦FROZEN-BUT-ACTIVE⟧ traffic-beats-declaration witness
     np.app = appNameForPID(busSessionPid)
     np.pos = n("elapsedTime"); np.dur = n("duration")
+    busLastMeta = (track: np.track, artist: np.artist, album: np.album, state: np.state, dur: np.dur, pos: np.pos)   // ⟦TV-MERGE⟧ AFTER pos/dur populate
     // Artwork arrives BASE64-encoded STRING via the JSON helper (in-process
     // internal_get gave raw Data); decode before the >100B sanity gate.
     if let b64 = d.object(forKey: "artworkData" as NSString) as? String,
@@ -925,10 +933,21 @@ func readNowPlaying() -> String {
         // ⟦MR-STALE⟧ fallback carries position too — the bar and the position-advance
         // clock need it; one extra 0.8s query is nothing on this (cold) path.
         let fpos = Double(runOA("tell application \"\(app)\" to return (player position as string)", 0.8) ?? "") ?? 0
+        if fpos > 0 { aeLastPos = fpos }   // ⟦TV-MERGE⟧ position truth from the traffic witness
         // duration arrived as line 4 of rec — Music reports seconds, Spotify ms.
         let rd = rec.components(separatedBy: "\n")
         var fdur = Double(rd.count > 3 ? rd[3] : "") ?? 0
         if app == "Spotify" { fdur /= 1000.0 }
+        if app == "TV", let bm = busLastMeta {
+            // ⟦TV-MERGE⟧ merge the witnesses: metadata (show name!) + duration
+            // from the bus, position from AE — held at the last AE truth when the
+            // AE probe stalls, so the bar neither blanks nor jumps between 157 and
+            // the live position on alternating polls (the fast blink).
+            let mp = fpos > 0 ? fpos : (aeLastPos > 0 ? aeLastPos : bm.pos)
+            let md = bm.dur > 0 ? bm.dur : (fdur > 0 ? fdur : 0)   // ⟦TV-MERGE⟧ the bus's exact duration (3209.914) beats AE's rounded one (3000)
+            let mrec = [bm.track, bm.artist, bm.album, String(md)].joined(separator: "\n")
+            return npJSON(app, st, mrec, pos: mp, dur: md)
+        }
         return npJSON(app, st, rec, pos: fpos, dur: fdur)
     }
     // ⟦ART-STARVE-NEUTRAL⟧ the fallback chain produced nothing: prefer the starved
