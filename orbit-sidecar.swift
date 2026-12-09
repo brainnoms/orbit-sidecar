@@ -130,7 +130,7 @@ func runPS() -> [(pid_t, String)] {
     }
     return out
 }
-let allow = ["Aperitif", "Google Chrome", "app_mode", "Twitch", "Music", "Discord", "Steam", "Spotify", "Safari", "Firefox", "VLC", "QuickTime", "iTunes"]
+let allow = ["Aperitif", "Google Chrome", "app_mode", "Twitch", "Music", "Discord", "Steam", "Spotify", "Safari", "Firefox", "VLC", "QuickTime", "iTunes", "TV.app"]  // ⟦TV-APP-LANE⟧ (t_11ba108c) the Apple TV app (com.apple.TV): path-substring precise — comm is the full exe path (/System/Applications/TV.app/...); "Activity Monitor.app" & friends verified disjoint
 
 // ---- CLAIM (card G, blueprint §4): transparent desktop-audio usurpation ------
 // A PROCESS TAP is a non-destructive claim: it captures the tapped process's rendered
@@ -694,6 +694,7 @@ var mrLastPos: Double = -1
 var mrFrozen = 0
 var artStarveKey = ""
 var artStarveAt: CFTimeInterval = 0
+var busSessionPid: Int = -1   // ⟦FROZEN-BUT-ACTIVE⟧ (t_11ba108c) bus session's processIdentifier at last read
 func readNowPlayingViaPerl() -> [String: Any]? {
     guard let paths = resolveHelperPaths() else { return nil }
     let p = Process()
@@ -758,7 +759,8 @@ func providerMediaRemote() -> NowPlaying? {
     np.artist = s("artist")
     np.album = s("album")
     np.state = ((d.object(forKey: "playing" as NSString) as? NSNumber)?.boolValue ?? false) ? "playing" : "paused"
-    np.app = appNameForPID(Int(n("processIdentifier")))
+    busSessionPid = Int(n("processIdentifier"))   // ⟦FROZEN-BUT-ACTIVE⟧ traffic-beats-declaration witness
+    np.app = appNameForPID(busSessionPid)
     np.pos = n("elapsedTime"); np.dur = n("duration")
     // Artwork arrives BASE64-encoded STRING via the JSON helper (in-process
     // internal_get gave raw Data); decode before the >100B sanity gate.
@@ -798,7 +800,30 @@ func npBusJSON(_ np: NowPlaying) -> String {
     guard let j = try? JSONSerialization.data(withJSONObject: obj), let str = String(data: j, encoding: .utf8) else { return "" }
     return str
 }
+// ⟦FROZEN-BUT-ACTIVE⟧ (t_11ba108c) TRAFFIC BEATS DECLARATION: is the bus session's
+// process rendering audio right now (or within the last 5s)? Same liveness semantics
+// as the stream frame (lastSeen<0.4s && peak>0.005) plus a lastLoud grace window to
+// ride quiet passages. Video apps (com.apple.TV — proven 2026-12-09) report SPARSE
+// elapsedTime: a frozen pos counter with live audio is a reporting artifact, not
+// staleness. A genuinely dead bus corpse (frozen + silent) still gets condemned.
+func busSessionActive() -> Bool {
+    guard busSessionPid > 0 else { return false }
+    let now = CACurrentMediaTime()
+    lock.lock(); defer { lock.unlock() }
+    for s in byObj.values where s.pid == busSessionPid {
+        if (now - s.lastSeen) < 0.4 && s.peak > 0.005 { return true }
+        if now - s.lastLoud < 5.0 { return true }
+    }
+    return false
+}
 func readNowPlaying() -> String {
+    // ⟦ART-STARVE-NEUTRAL⟧ (t_11ba108c) per-poll capture: when the bus record starves
+    // on art AND the Apple Events fallback produces NOTHING, serve the bus record
+    // (neutral tile) instead of blank. An art-less-but-healthy session (com.apple.TV —
+    // proven 2026-12-09: playing=True, pos advancing, ZERO artwork fields in the raw
+    // bus payload) must not render as EMPTY; blanking stays reserved for
+    // truly-empty-everywhere. Local to this poll — no stale carry-over between polls.
+    var starveBus: String? = nil
     // Provider chain (see seam above): OS Now Playing bus first; Apple Events
     // Music/Spotify below is the legacy fallback for anything that skips the bus.
     // ⟦MR-STALE / ART-STARVE⟧ The bus is fast but its cache is a liar: caught in the
@@ -822,7 +847,16 @@ func readNowPlaying() -> String {
                 if k != artStarveKey { artStarveKey = k; artStarveAt = CACurrentMediaTime() }
                 if CACurrentMediaTime() - artStarveAt < 8 { return s }
                 log("ART-STARVE \(k) 8s no art — falling back to Apple Events")
+                starveBus = s   // ⟦ART-STARVE-NEUTRAL⟧ if the fallback finds nothing, serve this (neutral tile) rather than blank
             }
+        } else if busSessionActive() {
+            // ⟦FROZEN-BUT-ACTIVE⟧ (t_11ba108c) pos counter frozen but the session's
+            // audio is live — video apps report sparse positions. Retain the record on
+            // EVERY frozen poll (the fallback still gets first crack; if it answers with
+            // data it wins). Log once at the conviction point: journal honesty, no spam.
+            let s2 = npBusJSON(np)
+            if !s2.isEmpty { starveBus = s2 }
+            if mrFrozen == 4 { log("MR-FROZEN-BUT-ACTIVE pos frozen at \(np.pos) — audio live; record retained, fallback first") }
         } else if mrFrozen == 4 {
             log("MR-STALE pos frozen at \(np.pos) — falling back to Apple Events")
         }
@@ -878,6 +912,9 @@ func readNowPlaying() -> String {
         if app == "Spotify" { fdur /= 1000.0 }
         return npJSON(app, st, rec, pos: fpos, dur: fdur)
     }
+    // ⟦ART-STARVE-NEUTRAL⟧ the fallback chain produced nothing: prefer the starved
+    // bus record (honest metadata, neutral tile) over a blank panel.
+    if let sb = starveBus { return sb }
     return empty
 }
 // ---- spoken-vs-music duck/pause (Slice A) -----------------------------------
